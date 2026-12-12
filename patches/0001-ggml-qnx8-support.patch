@@ -1,0 +1,100 @@
+diff --git a/ggml/src/ggml-backend-reg.cpp b/ggml/src/ggml-backend-reg.cpp
+index 680463c..2af51a2 100644
+--- a/ggml/src/ggml-backend-reg.cpp
++++ b/ggml/src/ggml-backend-reg.cpp
+@@ -3,6 +3,7 @@
+ #include "ggml-backend-dl.h"
+ #include "ggml-impl.h"
+ #include <algorithm>
++#include <climits>
+ #include <cstring>
+ #include <filesystem>
+ #include <memory>
+@@ -449,6 +450,27 @@ static fs::path get_executable_path() {
+         path.resize(path.size() * 2);
+     }
+ 
++    return base_path + "/";
++#elif defined(__QNX__)
++    std::string base_path = ".";
++    FILE * f = fopen("/proc/self/exefile", "r");
++    if (f != nullptr) {
++        char buf[PATH_MAX];
++        if (fgets(buf, sizeof(buf), f) != nullptr) {
++            size_t len = strlen(buf);
++            while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
++                buf[--len] = '\0';
++            }
++            if (len > 0) {
++                base_path = std::string(buf, len);
++                auto last_slash = base_path.find_last_of('/');
++                if (last_slash != std::string::npos) {
++                    base_path = base_path.substr(0, last_slash);
++                }
++            }
++        }
++        fclose(f);
++    }
+     return base_path + "/";
+ #elif defined(_WIN32)
+     std::vector<wchar_t> path(MAX_PATH);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 56943f0..b593b90 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2851,6 +2851,55 @@ static bool ggml_thread_apply_priority(int32_t prio) {
+     return true;
+ }
+ 
++#elif defined(__QNX__)
++#include <sys/neutrino.h>
++#include <sys/syspage.h>
++
++static bool ggml_thread_apply_affinity(const bool * mask) {
++    unsigned num_cpus = _syspage_ptr ? _syspage_ptr->num_cpu : 1;
++    unsigned rsize = RMSK_SIZE(num_cpus);
++    size_t buf_len = sizeof(int) + 2 * rsize * sizeof(unsigned);
++    int * rdata = (int *)calloc(1, buf_len);
++    if (!rdata) {
++        return false;
++    }
++    rdata[0] = (int)rsize;
++    unsigned * runmask = (unsigned *)(rdata + 1);
++    unsigned * inherit = runmask + rsize;
++    for (unsigned i = 0; i < num_cpus && i < GGML_MAX_N_THREADS; i++) {
++        if (mask[i]) {
++            RMSK_SET(i, runmask);
++            RMSK_SET(i, inherit);
++        }
++    }
++    int rc = ThreadCtl(_NTO_TCTL_RUNMASK_GET_AND_SET_INHERIT, rdata);
++    free(rdata);
++    if (rc == -1) {
++        fprintf(stderr, "warn: ThreadCtl RUNMASK failed: %s (%d)\n", strerror(errno), errno);
++        return false;
++    }
++    return true;
++}
++
++static bool ggml_thread_apply_priority(int32_t prio) {
++    struct sched_param p;
++    memset(&p, 0, sizeof(p));
++    int32_t policy = SCHED_RR;
++    switch (prio) {
++        case GGML_SCHED_PRIO_LOW:      policy = SCHED_RR;   p.sched_priority = 8;  break;
++        case GGML_SCHED_PRIO_NORMAL:   return true; /* keep inherited policy/priority */
++        case GGML_SCHED_PRIO_MEDIUM:   policy = SCHED_FIFO; p.sched_priority = 20; break;
++        case GGML_SCHED_PRIO_HIGH:     policy = SCHED_FIFO; p.sched_priority = 35; break;
++        case GGML_SCHED_PRIO_REALTIME: policy = SCHED_FIFO; p.sched_priority = 50; break;
++    }
++    int32_t err = pthread_setschedparam(pthread_self(), policy, &p);
++    if (err != 0) {
++        fprintf(stderr, "warn: failed to set QNX thread priority %d : %s (%d)\n", prio, strerror(err), err);
++        return false;
++    }
++    return true;
++}
++
+ #else // unsupported platforms
+ 
+ static bool ggml_thread_apply_affinity(const bool * mask) {

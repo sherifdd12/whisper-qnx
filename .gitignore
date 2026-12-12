@@ -1,0 +1,7 @@
+build/
+upstream/
+video/build/
+video/*.mp4
+*.bin
+*.wav
+__pycache__/
